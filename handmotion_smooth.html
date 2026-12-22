@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HandMotion Smooth</title>
+<style>
+:root{color-scheme:dark;--bg:#080d1b;--panel:#111a2d;--line:#293a59;--cyan:#54e6ff;--green:#63f5ae;--muted:#a9b7ce}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#f4f8ff;font:15px/1.5 system-ui,sans-serif}
+main{max-width:920px;margin:auto;padding:16px 13px 220px;display:grid;gap:14px}
+h1,h2{margin:0 0 8px}h2{font-size:17px}p{margin:8px 0;color:var(--muted)}
+section{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:15px}
+button{font:inherit;font-weight:700;border:2px solid var(--line);border-radius:12px;padding:12px 16px;background:#202d45;color:#fff;transition:transform .15s,background .15s}
+button.over{background:var(--cyan);color:#05101c;transform:scale(1.06)}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+#gesture{font-size:24px;font-weight:800;color:var(--cyan)}
+.stage{height:200px;position:relative;display:grid;place-items:center;background:#07101f;border-radius:13px;overflow:hidden}
+#shape{width:90px;height:90px;border-radius:22px;background:linear-gradient(135deg,#5ee7ff,#7868ff)}
+#draw{width:100%;height:280px;background:#07101f;border-radius:13px;display:block;touch-action:none}
+input{width:100%;accent-color:var(--cyan)}
+#target{position:absolute;left:45%;top:40%;width:56px;height:56px;padding:0;border-radius:50%;background:var(--green);transition:left .35s,top .35s,transform .15s}
+#cam{position:fixed;right:10px;bottom:10px;width:190px;max-width:42vw;aspect-ratio:4/3;border:2px solid var(--line);border-radius:14px;overflow:hidden;transform:scaleX(-1);display:none;background:#000;z-index:5}
+#cam video,#cam canvas{position:absolute;width:100%;height:100%}
+#cursor{position:fixed;left:0;top:0;width:30px;height:30px;margin:-15px;border:3px solid var(--green);border-radius:50%;pointer-events:none;z-index:9;display:none}
+#cursor.pinch{background:var(--green)}
+</style>
+</head>
+<body>
+<main>
+<section>
+  <h1>HandMotion Smooth</h1>
+  <p id="status" role="status">Camera is off.</p>
+  <div class="row"><button id="start">Start camera</button><button id="stop" disabled>Stop</button></div>
+  <div id="gesture">Waiting for hand</div>
+  <p>☝️ Point: move and draw · 🤏 Pinch: click · ✌️ Two fingers: scroll (hand high or low) · 🤟 Three fingers: volume (up or down) · 🖐️ Open palm: rotate, or swipe to change section · ✊ Fist: reset</p>
+</section>
+<section><h2>Object control</h2><div class="stage"><div id="shape"></div></div></section>
+<section><h2>Air drawing</h2><canvas id="draw"></canvas><p>Point over the board to draw.</p><div class="row"><button id="clear">Clear drawing</button><button id="save">Save drawing</button></div></section>
+<section><h2>Sound volume</h2><p>Volume <b id="volText">50%</b> (this page only)</p><input id="vol" type="range" min="0" max="100" value="50" aria-label="Volume"><button id="sound">Test sound</button></section>
+<section><h2>Target game</h2><p id="score">Score: 0</p><div class="stage"><button id="target" aria-label="Target"></button></div><p>Pinch the circle to score.</p><button id="reset">Reset score</button></section>
+</main>
+<div id="cam"><video id="video" playsinline muted></video><canvas id="track"></canvas></div>
+<div id="cursor"></div>
+
+<script type="module">
+const $=id=>document.getElementById(id);
+const CDN="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const video=$("video"),track=$("track"),tctx=track.getContext("2d"),board=$("draw"),dctx=board.getContext("2d"),cursor=$("cursor");
+let lib,tracker,stream,running=false,lastFrame=-1,prev=performance.now();
+
+// One Euro filter: steady when the hand is still, responsive when it moves fast
+function oneEuro(minCut=1.2,beta=6){
+  let x=null,dx=0,t0=0;
+  const a=(cut,dt)=>1/(1+1/(2*Math.PI*cut*dt));
+  return Object.assign((v,t)=>{
+    if(x===null){x=v;t0=t;return v}
+    const dt=Math.max((t-t0)/1000,.001);t0=t;
+    dx+=a(1,dt)*((v-x)/dt-dx);
+    return x+=a(minCut+beta*Math.abs(dx),dt)*(v-x);
+  },{reset(){x=null;dx=0}});
+}
+const fx=oneEuro(),fy=oneEuro();
+const goal={x:innerWidth/2,y:innerHeight/2},pos={...goal},rot={x:0,y:0},rotGoal={x:0,y:0};
+let visible=false,pose="none",candidate="none",count=0,pinched=false,over=null,pen=null,scrollSpeed=0,volume=50,volRef=null,history=[],swipeAt=0,score=0;
+
+function setVolume(v){volume=Math.max(0,Math.min(100,v));$("vol").value=volume;$("volText").textContent=Math.round(volume)+"%"}
+function hover(el){if(el===over)return;over?.classList.remove("over");el?.classList.add("over");over=el}
+function lose(){visible=false;pose=candidate="none";pinched=false;pen=null;volRef=null;history=[];fx.reset();fy.reset();hover(null);$("gesture").textContent="No hand"}
+
+function classify(h){
+  const d=(a,b)=>Math.hypot(h[a].x-h[b].x,(h[a].y-h[b].y)*.75);
+  const size=d(0,9);
+  // distance from wrist works even when the hand is tilted
+  const up=[8,12,16,20].map(t=>d(t,0)>d(t-2,0)*1.15);
+  const n=up.filter(Boolean).length,gap=d(4,8)/size;
+  pinched=pinched?gap<.5:gap<.28&&n>0;
+  if(pinched)return"pinch";
+  if(n===0)return"fist";
+  if(n===4)return"palm";
+  if(up[0]&&n===1)return"point";
+  if(up[0]&&up[1]&&n===2)return"two";
+  if(n===3&&!up[3])return"three";
+  return"other";
+}
+
+function update(h,now){
+  if(!h){lose();return}
+  visible=true;
+  const was=pinched,raw=classify(h);
+  // a pose must hold for 3 frames; pinch reacts at once
+  count=raw===candidate?count+1:1;candidate=raw;
+  if(raw==="pinch"||count>=3)pose=raw;
+  $("gesture").textContent={pinch:"Pinch",fist:"Fist",palm:"Open palm",point:"Pointing",two:"Scrolling",three:"Volume",other:"Hand found",none:"Hand found"}[pose];
+
+  const map=v=>Math.min(1,Math.max(0,(v-.18)/.64));
+  // freeze the cursor while pinching so the click lands where you aimed
+  const nx=fx(1-h[8].x,now),ny=fy(h[8].y,now);
+  if(!pinched){goal.x=map(nx)*(innerWidth-1);goal.y=map(ny)*(innerHeight-1)}
+  if(pinched&&!was)over?.click();
+
+  if(pose==="palm"){
+    rotGoal.y=(.5-h[9].x)*120;rotGoal.x=(.5-h[9].y)*80;
+    history.push({x:1-h[9].x,t:now});history=history.filter(p=>now-p.t<250);
+    const dx=history.at(-1).x-history[0].x;
+    if(Math.abs(dx)>.25&&now-swipeAt>900){
+      const all=[...document.querySelectorAll("section")];
+      const i=all.reduce((best,s,k)=>Math.abs(s.getBoundingClientRect().top)<Math.abs(all[best].getBoundingClientRect().top)?k:best,0);
+      all[Math.max(0,Math.min(all.length-1,i+(dx<0?1:-1)))].scrollIntoView({behavior:"smooth"});
+      swipeAt=now;history=[];
+    }
+  }else history=[];
+  if(pose==="fist")rotGoal.x=rotGoal.y=0;
+  if(pose==="three"){if(volRef!==null)setVolume(volume+(volRef-h[9].y)*200);volRef=h[9].y}else volRef=null;
+}
+
+function frame(now){
+  const dt=Math.min(now-prev,50)/1000;prev=now;
+  if(running&&video.readyState>=2&&video.currentTime!==lastFrame){
+    lastFrame=video.currentTime;
+    const h=tracker.detectForVideo(video,now).landmarks[0];
+    track.width=video.videoWidth;track.height=video.videoHeight;
+    if(h){
+      const u=new lib.DrawingUtils(tctx);
+      u.drawConnectors(h,lib.HandLandmarker.HAND_CONNECTIONS,{color:"#54e6ff",lineWidth:3});
+      u.drawLandmarks(h,{color:"#63f5ae",radius:3});
+    }
+    update(h,now);
+  }
+  // animate every screen refresh, even between camera frames
+  const k=1-Math.exp(-22*dt);
+  pos.x+=(goal.x-pos.x)*k;pos.y+=(goal.y-pos.y)*k;
+  cursor.style.display=visible?"block":"none";
+  cursor.style.transform=`translate(${pos.x}px,${pos.y}px)`;
+  cursor.classList.toggle("pinch",pinched);
+  if(visible)hover(document.elementFromPoint(pos.x,pos.y)?.closest("button")??null);
+
+  const lift=pos.y/innerHeight-.5;
+  const want=pose==="two"&&Math.abs(lift)>.12?(lift-Math.sign(lift)*.12)*2400:0;
+  scrollSpeed+=(want-scrollSpeed)*(1-Math.exp(-8*dt));
+  if(Math.abs(scrollSpeed)>5)scrollBy({top:scrollSpeed*dt,behavior:"instant"});
+
+  rot.x+=(rotGoal.x-rot.x)*k/3;rot.y+=(rotGoal.y-rot.y)*k/3;
+  $("shape").style.transform=`perspective(400px) rotateX(${rot.x}deg) rotateY(${rot.y}deg)`;
+
+  const r=board.getBoundingClientRect(),p={x:pos.x-r.left,y:pos.y-r.top};
+  if(visible&&pose==="point"&&p.x>=0&&p.y>=0&&p.x<=r.width&&p.y<=r.height){
+    if(pen){
+      const mid={x:(pen.x+p.x)/2,y:(pen.y+p.y)/2};
+      dctx.beginPath();dctx.moveTo(pen.mx,pen.my);dctx.quadraticCurveTo(pen.x,pen.y,mid.x,mid.y);dctx.stroke();
+      pen={...p,mx:mid.x,my:mid.y};
+    }else pen={...p,mx:p.x,my:p.y};
+  }else pen=null;
+  requestAnimationFrame(frame);
+}
+
+function resize(){
+  const r=board.getBoundingClientRect(),dpr=devicePixelRatio||1;
+  if(board.width===Math.round(r.width*dpr))return;
+  const old=document.createElement("canvas");old.width=board.width;old.height=board.height;old.getContext("2d").drawImage(board,0,0);
+  board.width=Math.round(r.width*dpr);board.height=Math.round(r.height*dpr);
+  dctx.drawImage(old,0,0,board.width,board.height);
+  dctx.setTransform(dpr,0,0,dpr,0,0);dctx.lineWidth=5;dctx.lineCap=dctx.lineJoin="round";dctx.strokeStyle="#54e6ff";
+}
+
+function stop(){
+  running=false;stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;
+  $("cam").style.display="none";$("start").disabled=false;$("stop").disabled=true;
+  lose();$("status").textContent="Camera is off.";
+}
+$("start").onclick=async()=>{
+  $("start").disabled=true;$("status").textContent="Loading hand tracking…";
+  try{
+    if(!tracker){
+      lib=await import(CDN+"/vision_bundle.mjs");
+      const files=await lib.FilesetResolver.forVisionTasks(CDN+"/wasm");
+      const make=delegate=>lib.HandLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL,delegate},runningMode:"VIDEO",numHands:1});
+      tracker=await make("GPU").catch(()=>make("CPU"));
+    }
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:640},height:{ideal:480}}});
+    video.srcObject=stream;await video.play();
+    running=true;$("cam").style.display="block";$("stop").disabled=false;$("status").textContent="Camera on. Show one hand.";
+  }catch(e){stop();$("status").textContent="Couldn’t start. Allow the camera, check your internet and try again. ("+e.message+")"}
+};
+$("stop").onclick=stop;
+$("vol").oninput=e=>setVolume(+e.target.value);
+$("sound").onclick=()=>{
+  const ac=new AudioContext(),o=ac.createOscillator(),g=ac.createGain();
+  g.gain.value=volume/100*.15;o.connect(g).connect(ac.destination);o.start();o.stop(ac.currentTime+.3);o.onended=()=>ac.close();
+};
+$("clear").onclick=()=>dctx.clearRect(0,0,board.width,board.height);
+$("save").onclick=()=>{const a=document.createElement("a");a.download="drawing.png";a.href=board.toDataURL();a.click()};
+$("target").onclick=()=>{$("score").textContent="Score: "+(++score);$("target").style.left=5+Math.random()*75+"%";$("target").style.top=5+Math.random()*60+"%"};
+$("reset").onclick=()=>{score=0;$("score").textContent="Score: 0"};
+addEventListener("resize",resize);addEventListener("pagehide",stop);
+resize();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
